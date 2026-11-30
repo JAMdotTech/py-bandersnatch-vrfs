@@ -17,12 +17,9 @@ class TestRingCapacity(unittest.TestCase):
             Path(__file__).resolve().parents[1]
             / "data/zcash-srs-2-11-uncompressed.bin"
         ).read_bytes()
-        cls.secrets = [secret_from_seed(i.to_bytes(8, "little")) for i in range(1023)]
+        cls.secrets = [secret_from_seed(i.to_bytes(32, "little")) for i in range(1023)]
         cls.publics = [public_from_secret(secret) for secret in cls.secrets]
-        # Legacy caller-side padding, retained only as an interoperability oracle.
-        cls.padding_point = bytes.fromhex(
-            "92ca79e61dd90c1573a8693f199bf6e1e86835cc715cdcf93f5ef222560023aa"
-        )
+
 
     def test_default_capacity_is_unchanged(self):
         for count in (0, 6, 300, 1023):
@@ -34,20 +31,20 @@ class TestRingCapacity(unittest.TestCase):
                 self.assertEqual(default.commitment, none.commitment)
                 self.assertEqual(default.commitment, explicit.commitment)
 
-    def test_capacity_matches_legacy_padding_and_cross_verifies(self):
+    def test_capacity_matches_null_key_padding_and_cross_verifies(self):
         for count in (6, 300, 1023):
             with self.subTest(count=count):
                 keys = self.publics[:count]
                 context = RingContext(self.ring_data, keys, ring_capacity=1023)
-                legacy = RingContext(
-                    self.ring_data, keys + [self.padding_point] * (1023 - count)
+                explicit = RingContext(
+                    self.ring_data, keys + [bytes(32)] * (1023 - count)
                 )
-                self.assertEqual(context.commitment, legacy.commitment)
+                self.assertEqual(context.commitment, explicit.commitment)
 
                 # Exercise the last actual member, not just an early ring position.
                 index = count - 1
                 expected = vrf_output(self.secrets[index], b"capacity-test")
-                for prover, verifier in ((context, legacy), (legacy, context)):
+                for prover, verifier in ((context, explicit), (explicit, context)):
                     signature = prover.ring_vrf_sign(
                         index, self.secrets[index], b"capacity-test", b"aux"
                     )
