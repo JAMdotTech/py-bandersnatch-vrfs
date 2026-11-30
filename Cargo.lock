@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "py_bandersnatch_vrfs"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ark-vrf",
  "pyo3",

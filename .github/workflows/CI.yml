@@ -39,8 +39,11 @@ jobs:
         platform:
           - runner: ubuntu-latest
             target: x86_64
-          - runner: ubuntu-latest
+          # This i686 image includes libatomic and passed the previous wheel release.
+          - runner: ubuntu-24.04
             target: x86
+            manylinux: '2_17'
+            container: quay.io/pypa/manylinux2014_i686@sha256:30305867f278896ee117b0d162a8e4f9b7b16819e6590f6139e14c5ed5b23fdd
           - runner: ubuntu-latest
             target: aarch64
           - runner: ubuntu-latest
@@ -55,7 +58,8 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist --interpreter python3.9 python3.10 python3.11 python3.12 python3.13 python3.14
           sccache: 'true'
-          manylinux: '2_28'
+          manylinux: ${{ matrix.platform.manylinux || '2_28' }}
+          container: ${{ matrix.platform.container }}
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
