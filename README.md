@@ -46,6 +46,9 @@ JAM profile or treat padding positions as validators.
 
 ## Installation
 
+Source builds require Rust 1.90 or newer. The CPython build matrix covers
+Python 3.11 through 3.15.
+
 ### Compile for local development
 
 ```
