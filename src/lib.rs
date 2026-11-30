@@ -1,24 +1,51 @@
-use pyo3::prelude::*;
-
-use ark_vrf::reexports::{
-    ark_serialize::{self, CanonicalDeserialize, CanonicalSerialize},
+use ark_vrf::reexports::ark_ec::AffineRepr;
+use ark_vrf::reexports::ark_serialize::{self, CanonicalDeserialize, CanonicalSerialize};
+use ark_vrf::suites::bandersnatch::{
+    BandersnatchSha512Ell2, Input, Output, PcsParams, Public, RingCommitment, RingProof, RingSetup,
+    Secret, ThinProof, VrfIo,
 };
-use ark_vrf::{suites::bandersnatch};
-use bandersnatch::{
-    BandersnatchSha512Ell2, IetfProof, Input, Output, Public, RingProof,
-    RingProofParams, Secret,
-};
-
-use pyo3::types::PyBytes;
-use std::fmt;
-use std::error::Error;
-use ark_vrf::ietf::{Proof};
+use ark_vrf::CanonicalDeserializeExact;
 use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
-/// Ring VRF context with an optional capacity independent of the member count.
+#[derive(CanonicalSerialize, CanonicalDeserialize)]
+struct ThinVrfSignature {
+    output: Output,
+    proof: ThinProof,
+}
+
+#[derive(CanonicalSerialize, CanonicalDeserialize)]
+struct RingVrfSignature {
+    output: Output,
+    proof: RingProof,
+}
+
+fn decode_secret(bytes: &[u8]) -> PyResult<Secret> {
+    let secret = Secret::deserialize_compressed_exact(bytes)
+        .map_err(|_| PyValueError::new_err("Invalid secret key"))?;
+    if secret.public().point().is_zero() {
+        return Err(PyValueError::new_err("Invalid secret key"));
+    }
+    Ok(secret)
+}
+
+fn input_point(data: &[u8]) -> PyResult<Input> {
+    Input::new(data).map_err(|_| PyValueError::new_err("Invalid VRF input"))
+}
+
+fn encode(value: &impl CanonicalSerialize) -> PyResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    value
+        .serialize_compressed(&mut bytes)
+        .map_err(|_| PyValueError::new_err("Could not encode VRF data"))?;
+    Ok(bytes)
+}
+
+/// A Bandersnatch draft-35 ring with a selectable proof domain.
 #[pyclass]
 struct RingContext {
-    ring_ctx: RingProofParams,
+    setup: RingSetup,
     ring: Vec<Public>,
     commitment: RingCommitment,
 }
@@ -32,322 +59,187 @@ impl RingContext {
         ring_public_keys: Vec<Vec<u8>>,
         ring_capacity: Option<usize>,
     ) -> PyResult<Self> {
-        let ring_capacity = ring_capacity.unwrap_or(ring_public_keys.len());
-        if ring_capacity < ring_public_keys.len() {
+        let capacity = ring_capacity.unwrap_or(ring_public_keys.len());
+        if capacity < ring_public_keys.len() {
             return Err(PyValueError::new_err(
                 "ring_capacity must be at least the number of public keys",
             ));
         }
-        let ring = vec_array_to_public(ring_public_keys);
-        let pts: Vec<_> = ring.iter().map(|pk| pk.0).collect();
-        // The native backend fills unused positions with its own padding point.
-        // Keep only supplied members in `ring` so padding is never a signing index.
-        let ring_ctx = ring_context(ring_data, ring_capacity)?;
-        let verifier_key = ring_ctx.verifier_key(&pts);
-        let commitment = verifier_key.commitment();
-        Ok(Self { ring_ctx, ring, commitment })
-    }
 
-    fn ring_vrf_verify(&self, py: Python, vrf_input_data: &[u8], aux_data: &[u8], signature: &[u8]) -> PyResult<Py<PyBytes>> {
-        use ark_vrf::ring::Verifier as _;
-        let out = py.detach(|| {
-            let sig = RingVrfSignature::deserialize_compressed(signature)
-                .map_err(|_| VrfError::InvalidSignature)?;
-            let input = vrf_input_point(vrf_input_data);
-            let output = sig.output;
-
-            let vkey = self.ring_ctx.verifier_key_from_commitment(self.commitment.clone());
-            let verifier = self.ring_ctx.verifier(vkey);
-
-            if Public::verify(input, output, aux_data, &sig.proof, &verifier).is_err() {
-                return Err(VrfError::VerificationError);
-            }
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&output.hash()[..32]);
-            Ok::<[u8;32], VrfError>(h)
-        }).map_err(|e: VrfError| PyValueError::new_err(e.to_string()))?;
-        Ok(PyBytes::new(py, &out).into())
-    }
-
-    fn ring_vrf_sign(&self, py: Python, prover_key_index: usize, secret_key: &[u8], vrf_input_data: &[u8], aux_data: &[u8]) -> PyResult<Py<PyBytes>> {
-        use ark_vrf::ring::Prover as _;
-        if prover_key_index >= self.ring.len() {
-            return Err(PyValueError::new_err(
-                "prover_key_index must refer to a supplied public key",
-            ));
+        let params =
+            PcsParams::deserialize_uncompressed_unchecked_exact(ring_data).map_err(|_| {
+                PyValueError::new_err("Invalid ring_data: cannot decode PCS parameters")
+            })?;
+        let capacity_error =
+            || PyValueError::new_err("ring_data does not support the requested ring_capacity");
+        let maximum = ark_vrf::ring::max_ring_size_from_pcs_domain_size::<BandersnatchSha512Ell2>(
+            params.powers_in_g1.len(),
+        )
+        .ok_or_else(capacity_error)?;
+        if capacity > maximum || params.powers_in_g2.len() < 2 {
+            return Err(capacity_error());
         }
-        let sig = py.detach(|| {
-            let secret = Secret::deserialize_compressed(&mut &secret_key[..]).map_err(|_| VrfError::DecodingError)?;
-            let input = vrf_input_point(vrf_input_data);
-            let output = secret.output(input);
 
-            let pts: Vec<_> = self.ring.iter().map(|pk| pk.0).collect();
-            let pkey = self.ring_ctx.prover_key(&pts);
-            let prover = self.ring_ctx.prover(pkey, prover_key_index);
-
-            let proof = secret.prove(input, output, aux_data, &prover);
-            let signature = RingVrfSignature { output, proof };
-            let mut buf = Vec::with_capacity(512);
-            signature.serialize_compressed(&mut buf).unwrap();
-            Ok::<Vec<u8>, VrfError>(buf)
-        }).map_err(|e: VrfError| PyValueError::new_err(e.to_string()))?;
-        Ok(PyBytes::new(py, &sig).into())
+        let setup = RingSetup::from_pcs_params(capacity, params).map_err(|_| capacity_error())?;
+        // GP Appendix G substitutes the suite's padding for an invalid validator key.
+        let ring: Vec<_> = ring_public_keys
+            .iter()
+            .map(|bytes| {
+                Public::deserialize_compressed_exact(bytes)
+                    .ok()
+                    .filter(|key| !key.point().is_zero())
+                    .unwrap_or_else(Public::padding)
+            })
+            .collect();
+        let commitment = setup
+            .verifier_key(&ring)
+            .map_err(|_| PyValueError::new_err("Invalid ring members"))?
+            .commitment();
+        Ok(Self {
+            setup,
+            ring,
+            commitment,
+        })
     }
 
     #[getter]
-    fn commitment(&self, py: Python) -> PyResult<Py<PyBytes>> {
-        let mut bytes = Vec::with_capacity(128);
-        self.commitment.serialize_compressed(&mut bytes).unwrap();
-        Ok(PyBytes::new(py, &bytes).into())
+    fn commitment(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
+        Ok(PyBytes::new(py, &encode(&self.commitment)?).into())
+    }
+
+    fn ring_vrf_sign(
+        &self,
+        py: Python<'_>,
+        prover_key_index: usize,
+        secret_key: &[u8],
+        vrf_input_data: &[u8],
+        aux_data: &[u8],
+    ) -> PyResult<Py<PyBytes>> {
+        let public = self.ring.get(prover_key_index).ok_or_else(|| {
+            PyValueError::new_err("prover_key_index must refer to a supplied public key")
+        })?;
+        let signature = py.detach(|| {
+            let secret = decode_secret(secret_key)?;
+            if secret.public().point() != public.point() {
+                return Err(PyValueError::new_err(
+                    "Secret key does not match the ring member",
+                ));
+            }
+            let io = secret.vrf_io(input_point(vrf_input_data)?);
+            let key = self
+                .setup
+                .prover_key(&self.ring)
+                .map_err(|_| PyValueError::new_err("Invalid ring members"))?;
+            let prover = self.setup.ring_context().ring_prover(key, prover_key_index);
+            let proof = secret.prove_ring(io, aux_data, &prover);
+            encode(&RingVrfSignature {
+                output: io.output,
+                proof,
+            })
+        })?;
+        Ok(PyBytes::new(py, &signature).into())
+    }
+
+    fn ring_vrf_verify(
+        &self,
+        py: Python<'_>,
+        vrf_input_data: &[u8],
+        aux_data: &[u8],
+        signature: &[u8],
+    ) -> PyResult<Py<PyBytes>> {
+        let output = py.detach(|| {
+            let signature = RingVrfSignature::deserialize_compressed_exact(signature)
+                .map_err(|_| PyValueError::new_err("Invalid signature"))?;
+            let io = VrfIo {
+                input: input_point(vrf_input_data)?,
+                output: signature.output,
+            };
+            let key = self
+                .setup
+                .verifier_key_from_commitment(self.commitment.clone());
+            let verifier = self.setup.ring_context().ring_verifier(key);
+            signature
+                .proof
+                .verify(io, aux_data, &verifier)
+                .map_err(|_| PyValueError::new_err("Verification error"))?;
+            Ok::<_, PyErr>(io.output.hash::<32>())
+        })?;
+        Ok(PyBytes::new(py, &output).into())
     }
 }
 
-
-// This is the IETF `Prove` procedure output as described in section 2.2
-// of the Bandersnatch VRFs specification
-#[derive(CanonicalSerialize, CanonicalDeserialize)]
-struct IetfVrfSignature {
-    output: Output,
-    proof: IetfProof,
-}
-
-// This is the IETF `Prove` procedure output as described in section 4.2
-// of the Bandersnatch VRFs specification
-#[derive(CanonicalSerialize, CanonicalDeserialize)]
-struct RingVrfSignature {
-    output: Output,
-    // This contains both the Pedersen proof and actual ring proof.
-    proof: RingProof,
-}
-
-// ring context data
-fn ring_context(ring_data: &[u8], ring_capacity: usize) -> PyResult<RingProofParams> {
-    use bandersnatch::PcsParams;
-    use ark_vrf::ring::{max_ring_size_from_pcs_domain_size, pcs_domain_size};
-
-    let pcs_params = PcsParams::deserialize_uncompressed_unchecked(&mut &ring_data[..])
-        .map_err(|_| PyValueError::new_err("Invalid ring_data: cannot decode PCS parameters"))?;
-    // Bound capacity before the upstream domain-size arithmetic, which is unchecked.
-    // Check the minimum SRS size before using its inverse domain-size conversion.
-    if pcs_params.powers_in_g1.len() < pcs_domain_size::<BandersnatchSha512Ell2>(0)
-        || pcs_params.powers_in_g2.len() < 2
-        || ring_capacity
-            > max_ring_size_from_pcs_domain_size::<BandersnatchSha512Ell2>(
-                pcs_params.powers_in_g1.len(),
-            )
-    {
-        return Err(PyValueError::new_err(
-            "ring_data does not support the requested ring_capacity",
-        ));
-    }
-    RingProofParams::from_pcs_params(ring_capacity, pcs_params).map_err(|_| {
-        PyValueError::new_err("ring_data does not support the requested ring_capacity")
-    })
-}
-
-// Construct VRF Input Point from arbitrary data (section 1.2)
-fn vrf_input_point(vrf_input_data: &[u8]) -> Input {
-    Input::new(vrf_input_data).unwrap()
-}
-
-fn vrf_output_point(vrf_output_data: &[u8]) -> Output {
-    let point =
-        <BandersnatchSha512Ell2 as ark_vrf::Suite>::data_to_point(vrf_output_data)
-            .unwrap();
-    Output::from_affine(point)
-}
-
-type RingCommitment = ark_vrf::ring::RingCommitment<BandersnatchSha512Ell2>;
-
-pub type PublicKey = [u8; 32];
-pub type SecretKey = [u8; 32];
-
-fn vec_array_to_public(ring_public_keys: Vec<Vec<u8>>) -> Vec<Public> {
-    let fallback_public = Public::from_affine(RingProofParams::padding_point());
-
-    let ring_set: Vec<Public> = ring_public_keys.iter()
-        .map(|key_bytes| {
-            Public::deserialize_compressed_unchecked(&mut &key_bytes[..])
-                .unwrap_or_else(|_| fallback_public.clone())
+#[pyfunction]
+fn thin_vrf_sign(
+    secret_key: &[u8],
+    vrf_input_data: &[u8],
+    aux_data: &[u8],
+    py: Python<'_>,
+) -> PyResult<Py<PyBytes>> {
+    let signature = py.detach(|| {
+        let secret = decode_secret(secret_key)?;
+        let io = secret.vrf_io(input_point(vrf_input_data)?);
+        let proof = secret.prove_thin(io, aux_data);
+        encode(&ThinVrfSignature {
+            output: io.output,
+            proof,
         })
-        .collect();
-    ring_set
-}
-
-fn vrf_output_inner(secret: &Secret, vrf_input_data: &[u8]) -> Vec<u8> {
-
-    let input = vrf_input_point(vrf_input_data);
-    let output = secret.output(input);
-
-    let vrf_output_hash: [u8; 32] = output.hash()[..32].try_into().unwrap();
-    vrf_output_hash.to_vec()
+    })?;
+    Ok(PyBytes::new(py, &signature).into())
 }
 
 #[pyfunction]
-fn vrf_output(secret_key: &[u8], vrf_input_data: &[u8], py: Python) -> PyResult<Py<PyBytes>> {
-
-    let secret = Secret::deserialize_compressed(
-        &mut &secret_key[..]
-    ).map_err(|err| PyValueError::new_err(format!("Invalid secret_key: {}", err.to_string())))?;
-
-   let vrf_output = crate::vrf_output_inner(&secret, vrf_input_data);
-   Ok(PyBytes::new(py, &vrf_output).into())
-}
-
-fn ietf_vrf_sign_inner(secret_key: &[u8], vrf_input_data: &[u8], aux_data: &[u8]) -> Vec<u8> {
-    use ark_vrf::ietf::Prover as _;
-
-    let secret = Secret::deserialize_compressed(&mut &secret_key[..]).unwrap();
-    let input = vrf_input_point(vrf_input_data);
-    let output = secret.output(input);
-
-    let proof = secret.prove(input, output, aux_data);
-
-    // Output and IETF Proof bundled together (as per section 2.2)
-    let signature = IetfVrfSignature { output, proof };
-    let mut buf = Vec::new();
-    signature.serialize_compressed(&mut buf).unwrap();
-    buf
-}
-
-#[pyfunction]
-fn ietf_vrf_sign(secret_key: &[u8], vrf_input_data: &[u8], aux_data: &[u8], py: Python) -> PyResult<Py<PyBytes>> {
-   let signature = ietf_vrf_sign_inner(secret_key, vrf_input_data, aux_data);
-   Ok(PyBytes::new(py, &signature).into())
-}
-
-#[derive(Debug)]
-pub enum VrfError {
-    DecodingError,
-    VerificationError,
-    InvalidSignature,
-}
-
-impl fmt::Display for VrfError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            VrfError::DecodingError => write!(f, "Decoding error"),
-            VrfError::VerificationError => write!(f, "Verification error"),
-            VrfError::InvalidSignature => write!(f, "Invalid signature"),
-        }
-    }
-}
-
-impl Error for VrfError {}
-
-fn ietf_vrf_verify_inner(public_key: &[u8], vrf_input_data: &[u8], aux_data: &[u8], signature: &[u8]) -> Result<[u8; 32], VrfError> {
-    use ark_vrf::ietf::Verifier as _;
-
-    let public = Public::deserialize_compressed(public_key).unwrap();
-    let signature = IetfVrfSignature::deserialize_compressed(signature).map_err(|_| VrfError::VerificationError)?;
-
-    let input = vrf_input_point(vrf_input_data);
-    let output = signature.output;
-
-    if public.verify(input, output, aux_data, &signature.proof).is_err() {
-        return Err(VrfError::VerificationError)
-    }
-
-    let vrf_output_hash: [u8; 32] = output.hash()[..32].try_into().unwrap();
-    Ok(vrf_output_hash)
-}
-
-#[pyfunction]
-fn ietf_vrf_verify(
+fn thin_vrf_verify(
     public_key: &[u8],
     vrf_input_data: &[u8],
     aux_data: &[u8],
     signature: &[u8],
-    py: Python,
+    py: Python<'_>,
 ) -> PyResult<Py<PyBytes>> {
-    let out = py
-        .detach(|| ietf_vrf_verify_inner(public_key, vrf_input_data, aux_data, signature))
-        .map_err(|e| match e {
-            VrfError::InvalidSignature => PyValueError::new_err("Verify failed: Invalid signature"),
-            VrfError::VerificationError => PyValueError::new_err("Verify failed: Verification error"),
-            VrfError::DecodingError => PyValueError::new_err("Verify failed: Decoding error"),
-        })?;
-    Ok(PyBytes::new(py, &out).into())
+    let output = py.detach(|| {
+        let public = Public::deserialize_compressed_exact(public_key)
+            .map_err(|_| PyValueError::new_err("Invalid public key"))?;
+        let signature = ThinVrfSignature::deserialize_compressed_exact(signature)
+            .map_err(|_| PyValueError::new_err("Invalid signature"))?;
+        let io = VrfIo {
+            input: input_point(vrf_input_data)?,
+            output: signature.output,
+        };
+        public
+            .verify_thin(io, aux_data, &signature.proof)
+            .map_err(|_| PyValueError::new_err("Verification error"))?;
+        Ok::<_, PyErr>(io.output.hash::<32>())
+    })?;
+    Ok(PyBytes::new(py, &output).into())
 }
 
 #[pyfunction]
-fn secret_from_seed(seed: &[u8], py: Python) -> PyResult<Py<PyBytes>> {
-    let secret = Secret::from_seed(&seed);
-    let mut secret_key = Vec::new();
-    secret.serialize_compressed(&mut secret_key).unwrap();
-    Ok(PyBytes::new(py, &secret_key).into())
+fn vrf_output(secret_key: &[u8], vrf_input_data: &[u8], py: Python<'_>) -> PyResult<Py<PyBytes>> {
+    let output = decode_secret(secret_key)?
+        .output(input_point(vrf_input_data)?)
+        .hash::<32>();
+    Ok(PyBytes::new(py, &output).into())
 }
 
 #[pyfunction]
-fn public_from_secret(secret_key: &[u8], py: Python) -> PyResult<Py<PyBytes>> {
-    let secret = Secret::deserialize_compressed(&mut &secret_key[..]).unwrap();
-    let mut public_key = Vec::new();
-    secret.public().serialize_compressed(&mut public_key).unwrap();
-    Ok(PyBytes::new(py, &public_key).into())
-}
-
-fn serialize_to_vec<S: CanonicalSerialize>(item: &S) -> Vec<u8> {
-    let mut vec = Vec::new();
-    item.serialize_compressed(&mut vec).unwrap();
-    vec
-}
-
-#[pyclass]
-struct PyProof {
-
-    #[pyo3(get)]
-    pub c: Py<PyBytes>,
-
-    #[pyo3(get)]
-    pub s: Py<PyBytes>,
-}
-
-#[pymethods]
-impl PyProof {
-    #[new]
-    fn new(py: Python, c_data: Vec<u8>, s_data: Vec<u8>) -> Self {
-        PyProof {
-            c: PyBytes::new(py, &c_data).into(),
-            s: PyBytes::new(py, &s_data).into(),
-        }
-    }
-}
-
-impl From<Proof<BandersnatchSha512Ell2>> for PyProof {
-    fn from(proof: Proof<BandersnatchSha512Ell2>) -> Self {
-        Python::attach(|py| PyProof::new(
-            py, serialize_to_vec(&proof.c), serialize_to_vec(&proof.s)
-        ))
-    }
-}
-
-fn generate_vrf_proof_inner(secret_key: &[u8], vrf_input_data: &[u8], vrf_output_data: &[u8], aux_data: &[u8]) -> Proof<BandersnatchSha512Ell2> {
-    use ark_vrf::ietf::{Prover};
-    let secret = Secret::deserialize_compressed(&mut &secret_key[..]).unwrap();
-    let input = vrf_input_point(vrf_input_data);
-    let output = vrf_output_point(vrf_output_data);
-    secret.prove(input, output, aux_data)
+fn secret_from_seed(seed: &[u8], py: Python<'_>) -> PyResult<Py<PyBytes>> {
+    let seed = seed
+        .try_into()
+        .map_err(|_| PyValueError::new_err("Bandersnatch seeds must contain 32 bytes"))?;
+    Ok(PyBytes::new(py, &encode(&Secret::from_seed(seed))?).into())
 }
 
 #[pyfunction]
-fn generate_vrf_proof(secret_key: &[u8], vrf_input_data: &[u8], vrf_output_data: &[u8], aux_data: &[u8]) -> PyResult<PyProof> {
-    let proof = generate_vrf_proof_inner(secret_key, vrf_input_data, vrf_output_data, aux_data);
-    let py_proof = proof.into();
-    Ok(py_proof)
+fn public_from_secret(secret_key: &[u8], py: Python<'_>) -> PyResult<Py<PyBytes>> {
+    Ok(PyBytes::new(py, &encode(&decode_secret(secret_key)?.public())?).into())
 }
 
-
-
-/// A Python module implemented in Rust.
 #[pymodule]
 fn bandersnatch_vrfs(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(ietf_vrf_sign, m)?)?;
+    m.add_function(wrap_pyfunction!(thin_vrf_sign, m)?)?;
+    m.add_function(wrap_pyfunction!(thin_vrf_verify, m)?)?;
     m.add_function(wrap_pyfunction!(vrf_output, m)?)?;
-    m.add_function(wrap_pyfunction!(ietf_vrf_verify, m)?)?;
     m.add_function(wrap_pyfunction!(secret_from_seed, m)?)?;
     m.add_function(wrap_pyfunction!(public_from_secret, m)?)?;
-    m.add_function(wrap_pyfunction!(generate_vrf_proof, m)?)?;
-    m.add_class::<PyProof>()?;
     m.add_class::<RingContext>()?;
     Ok(())
 }

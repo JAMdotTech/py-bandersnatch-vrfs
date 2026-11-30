@@ -1,5 +1,12 @@
 # py-bandersnatch-vrfs
-Python Bandersnatch VRFs library utilizing the RUST [ark-ec-vrfs](https://github.com/davxy/ark-ecvrf) cryptographic library
+
+Python bindings for the Bandersnatch suite in [ark-vrf](https://github.com/davxy/ark-vrf).
+Version 0.7 uses Bandersnatch draft 35 and targets JAM Graypaper 0.8.1.
+
+Use `secret_from_seed` with a 32-byte seed. `thin_vrf_sign` returns the
+96-byte output and proof, and `thin_vrf_verify` returns the 32-byte VRF
+output hash. `RingContext` signs and verifies 784-byte ring signatures and
+exposes the 144-byte commitment.
 
 ## Ring capacity
 
@@ -24,7 +31,8 @@ The capacity selects the native proof domain, which rounds up to a supported
 size. Different capacities can therefore select the same domain. Unused
 positions are filled internally with the native library's padding point;
 callers do not need to construct a padded key list or hard-code a curve point.
-The commitment still depends on the supplied keys and their order.
+The commitment depends on the supplied keys and their order. An invalid
+validator key occupies its position using the draft-35 padding point.
 
 Signing indices refer only to the supplied `public_keys`. An index at or beyond
 `len(public_keys)` raises `ValueError`, even if it fits the requested capacity.

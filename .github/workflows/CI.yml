@@ -34,12 +34,16 @@ jobs:
   linux:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
+      fail-fast: false
       matrix:
         platform:
           - runner: ubuntu-latest
             target: x86_64
-          - runner: ubuntu-latest
+          # This i686 image includes libatomic and passed the previous wheel release.
+          - runner: ubuntu-24.04
             target: x86
+            manylinux: '2_17'
+            container: quay.io/pypa/manylinux2014_i686@sha256:30305867f278896ee117b0d162a8e4f9b7b16819e6590f6139e14c5ed5b23fdd
           - runner: ubuntu-latest
             target: aarch64
           - runner: ubuntu-latest
@@ -48,16 +52,14 @@ jobs:
             target: ppc64le
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: 3.x
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist --interpreter python3.9 python3.10 python3.11 python3.12 python3.13 python3.14
           sccache: 'true'
-          manylinux: auto
+          manylinux: ${{ matrix.platform.manylinux || '2_28' }}
+          container: ${{ matrix.platform.container }}
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
@@ -67,6 +69,7 @@ jobs:
   musllinux:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
+      fail-fast: false
       matrix:
         platform:
           - runner: ubuntu-latest
@@ -79,14 +82,11 @@ jobs:
             target: armv7
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: 3.x
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist --interpreter python3.9 python3.10 python3.11 python3.12 python3.13 python3.14
           sccache: 'true'
           manylinux: musllinux_1_2
       - name: Upload wheels
@@ -130,29 +130,36 @@ jobs:
           path: dist
 
   macos:
+    name: macOS (${{ matrix.platform.target }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.platform.runner }}
     strategy:
+      fail-fast: false
       matrix:
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
         platform:
-          - runner: macos-14
+          - runner: macos-15-intel
             target: x86_64
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: 3.x
+          python-version: ${{ matrix.python-version }}
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist --interpreter python
           sccache: 'true'
+      - name: Install built wheel
+        run: python -m pip install --no-index --find-links dist bandersnatch_vrfs
+      - name: Run tests
+        run: python -m unittest discover -s test -v
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-${{ matrix.platform.target }}
+          name: wheels-macos-${{ matrix.platform.target }}-py${{ matrix.python-version }}
           path: dist
 
   sdist:
